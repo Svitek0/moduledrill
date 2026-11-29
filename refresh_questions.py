@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pull the SAT Suite Educator Question Bank into a single questions.js blob."""
-import json, os, re, sys, urllib.request, urllib.error
+import json, os, random, re, sys, time, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 
 LIST_URL = 'https://qbank-api.collegeboard.org/msreportingquestionbank-prod/questionbank/digital/get-questions'
@@ -15,7 +15,14 @@ SECTIONS = {
 }
 
 
-def post(url, payload, tries=4):
+def post(url, payload, tries=5):
+    """Retry with exponential backoff and jitter.
+
+    This used to retry immediately. Under throttling every worker then retried
+    at once, which is the worst thing to do to a server that is already asking
+    you to slow down: a refresh lost 1620 of 2030 questions that way. The
+    jitter matters as much as the delay — it stops the pool retrying in lockstep.
+    """
     for attempt in range(tries):
         try:
             req = urllib.request.Request(
@@ -25,6 +32,7 @@ def post(url, payload, tries=4):
         except Exception:
             if attempt == tries - 1:
                 return None
+            time.sleep((2 ** attempt) * 0.5 + random.random())
     return None
 
 
@@ -141,11 +149,22 @@ def main():
     for name, params in SECTIONS.items():
         meta = get_meta(name, params, live)
         print('%s: fetching %d questions...' % (name, len(meta)), flush=True)
-        with ThreadPoolExecutor(max_workers=24) as pool:
+        # gentle on their servers, as the README asks; the wall time is
+        # dominated by latency anyway, so this costs about a minute
+        with ThreadPoolExecutor(max_workers=6) as pool:
             got = list(pool.map(fetch_one, meta))
         qs = [q for q in got if q]
+        dropped = len(got) - len(qs)
         print('  -> %d ok, %d dropped, %d active' % (
-            len(qs), len(got) - len(qs), sum(q['live'] for q in qs)), flush=True)
+            len(qs), dropped, sum(q['live'] for q in qs)), flush=True)
+        # A throttled run that still wrote its output would produce a bundle and
+        # a gridins.js built from whatever happened to arrive — quietly wrong,
+        # which is worse than no file at all.
+        if dropped > len(got) * 0.02:
+            sys.exit('\nAborting: %d of %d %s questions failed to download (%.0f%%).\n'
+                     'Nothing was written. This is usually rate limiting — wait a '
+                     'few minutes and run it again.' % (dropped, len(got), name,
+                                                        100.0 * dropped / len(got)))
         out[name] = qs
     write(dest, out)
     # keep the shipped grid-in id list in step with the bank it came from
